@@ -54,6 +54,14 @@ class SymptomRequest(BaseModel):
     text: Optional[str] = None
 
 
+class AssessmentRequest(BaseModel):
+    symptoms: list[str] = Field(default_factory=list)
+    text: Optional[str] = None
+    additional_text: Optional[str] = None
+    answers: dict[str, Optional[bool]] = Field(default_factory=dict)
+    followup_count: int = Field(default=0, ge=0, le=10)
+
+
 def find_csv(filename: str) -> Path:
     """Find a dataset CSV even if KaggleHub created an extra nested folder."""
     matches = list(DATA_DIR.rglob(filename)) if DATA_DIR.exists() else []
@@ -200,6 +208,222 @@ def disease_details(disease: str) -> dict:
 # -----------------------------------------------------------------------------
 # API routes
 # -----------------------------------------------------------------------------
+
+def rank_assessment_candidates(positive: set[str], negative: set[str]):
+    """Rank dataset matches using reported and explicitly denied symptoms.
+    This is a dataset-fit heuristic, not a clinical probability.
+    """
+    ranked = []
+
+    for disease, symptoms in disease_symptoms.items():
+        matched = symptoms.intersection(positive)
+        contradicted = symptoms.intersection(negative)
+
+        if not matched:
+            continue
+
+        total_weight = sum(severity_weights.get(s, 1.0) for s in symptoms) or 1.0
+        matched_weight = sum(severity_weights.get(s, 1.0) for s in matched)
+
+        recall = matched_weight / total_weight
+        precision = len(matched) / max(1, len(positive))
+        contradiction = len(contradicted) / max(1, len(negative))
+
+        fit = 100 * (0.65 * recall + 0.35 * precision)
+        fit *= (1 - 0.65 * contradiction)
+
+        ranked.append({
+            "disease": disease.title(),
+            "dataset_match_index": round(max(0, fit), 1),
+            "matched_symptoms": sorted(matched),
+            "conflicting_symptoms": sorted(contradicted),
+            "description": descriptions.get(disease, ""),
+        })
+
+    ranked.sort(
+        key=lambda item: (
+            item["dataset_match_index"],
+            len(item["matched_symptoms"]),
+            -len(item["conflicting_symptoms"]),
+        ),
+        reverse=True,
+    )
+    return ranked
+
+
+def choose_followup_question(candidates, answered: set[str]):
+    """Choose a dataset symptom that best separates candidate diseases."""
+    if len(candidates) < 2:
+        return None
+
+    # Compare the top ten candidates, not the entire disease list.
+    pool = candidates[:10]
+    all_candidate_symptoms = set()
+
+    for candidate in pool:
+        disease_key = normalize_disease(candidate["disease"])
+        all_candidate_symptoms.update(disease_symptoms.get(disease_key, set()))
+
+    best_symptom = None
+    best_information_score = 0
+
+    for symptom in all_candidate_symptoms - answered:
+        present_count = 0
+
+        for candidate in pool:
+            disease_key = normalize_disease(candidate["disease"])
+            if symptom in disease_symptoms.get(disease_key, set()):
+                present_count += 1
+
+        proportion = present_count / len(pool)
+        information_score = proportion * (1 - proportion)
+
+        if information_score > best_information_score:
+            best_information_score = information_score
+            best_symptom = symptom
+
+    # Avoid asking a question that barely distinguishes the candidates.
+    if best_information_score < 0.08:
+        return None
+
+    return best_symptom
+
+
+@app.post("/assessment/next")
+def next_assessment_step(request: AssessmentRequest):
+    """Return either a discriminating follow-up question or up to 3 matches."""
+
+    parts = [str(item) for item in request.symptoms if str(item).strip()]
+
+    if request.text and request.text.strip():
+        parts.append(request.text.strip())
+
+    if request.additional_text and request.additional_text.strip():
+        parts.append(request.additional_text.strip())
+
+    user_text = " ".join(parts).strip()
+
+    positive = extract_symptoms(user_text)
+    negative = set()
+
+    for symptom, answer in request.answers.items():
+        normalized = clean_text(symptom)
+        if normalized not in known_symptoms:
+            continue
+
+        if answer is True:
+            positive.add(normalized)
+        elif answer is False:
+            negative.add(normalized)
+
+    # An explicitly reported symptom takes priority over an old answer.
+    negative -= positive
+
+    if not user_text and not positive:
+        return {
+            "done": False,
+            "question": "Please describe at least one symptom you are experiencing.",
+            "options": [],
+            "results": [],
+            "message": "You can type your symptoms in your own words.",
+            "followup_count": request.followup_count,
+        }
+
+    # Basic safety escalation for potentially urgent warning signs.
+    urgent_patterns = [
+        r"(severe chest pain|chest pain with breathlessness)",
+        r"(difficulty breathing|trouble breathing|cannot breathe)",
+        r"(severe bleeding|uncontrolled bleeding)",
+        r"(fainting|unconscious|unresponsive)",
+        r"(seizure|convulsion)",
+        r"(sudden weakness|face drooping|slurred speech)",
+        r"(blue lips|severe allergic reaction)",
+    ]
+
+    if any(re.search(pattern, clean_text(user_text)) for pattern in urgent_patterns):
+        return {
+            "done": True,
+            "question": None,
+            "options": [],
+            "results": [],
+            "message": (
+                "Your description includes a potentially urgent warning sign. "
+                "Please seek urgent medical assessment now through your local "
+                "emergency service or nearest emergency department. Do not wait "
+                "for this questionnaire to finish. This chatbot cannot assess emergencies."
+            ),
+            "followup_count": request.followup_count,
+            "urgent": True,
+        }
+
+    if not positive:
+        return {
+            "done": True,
+            "question": None,
+            "options": [],
+            "results": [],
+            "message": (
+                "I could not identify a symptom from the supplied datasets. "
+                "Please describe your concern in more detail or consult a qualified "
+                "healthcare professional. An unrecognized symptom does not mean "
+                "that nothing is wrong."
+            ),
+            "followup_count": request.followup_count,
+        }
+
+    candidates = rank_assessment_candidates(positive, negative)
+
+    if not candidates:
+        return {
+            "done": True,
+            "question": None,
+            "options": [],
+            "results": [],
+            "message": (
+                "The supplied datasets did not produce a useful match. "
+                "This does not rule out a health condition. Please consult a "
+                "qualified healthcare professional."
+            ),
+            "recognized_symptoms": sorted(positive),
+            "followup_count": request.followup_count,
+        }
+
+    answered = positive | negative | {clean_text(s) for s in request.answers.keys()}
+    question_count = request.followup_count
+
+    next_symptom = None
+    if question_count < 5 and len(candidates) > 1:
+        next_symptom = choose_followup_question(candidates, answered)
+
+    common_message = (
+        "These are educational matches from the supplied datasets, not a medical "
+        "diagnosis. The dataset match index is not a disease probability or a "
+        "measure of medical risk. A healthcare professional must assess health concerns."
+    )
+
+    if next_symptom:
+        return {
+            "done": False,
+            "question": f"Are you also experiencing {next_symptom}?",
+            "question_symptom": next_symptom,
+            "options": ["Yes", "No", "Not sure"],
+            "results": [],
+            "message": common_message,
+            "recognized_symptoms": sorted(positive),
+            "followup_count": question_count,
+        }
+
+    return {
+        "done": True,
+        "question": None,
+        "options": [],
+        "results": candidates[:3],
+        "message": common_message,
+        "recognized_symptoms": sorted(positive),
+        "followup_count": question_count,
+    }
+
+
 @app.get("/")
 def home():
     return {

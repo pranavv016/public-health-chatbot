@@ -464,7 +464,7 @@ const talkBtn=document.getElementById('talkBtn');
 
 // Replace with your deployed FastAPI backend URL.
 // For local testing only, use "http://localhost:8000".
-const API_BASE="https://contribute-common-centered-branches.trycloudflare.com";
+const API_BASE = "https://cow-bowl-here-attacks.trycloudflare.com";
 
 function addMessage(text,sender){
   const div=document.createElement('div');
@@ -523,30 +523,176 @@ function addResults(data){
   wrapper.appendChild(note);
   messages.appendChild(wrapper); messages.scrollTop=messages.scrollHeight;
 }
-async function handleSend(customText){
-  const text=(customText||input.value).trim(); if(!text) return;
-  addMessage(text,'user'); input.value='';
-  document.getElementById('assistant').scrollIntoView({behavior:'smooth',block:'center'});
-  const symptoms=text.toLowerCase().split(/,| and /).map(s=>s.trim()).filter(Boolean);
-  addLoadingMessage(); sendBtn.disabled=true;
-  try{
-    const res=await fetch(`${API_BASE.replace(/\/$/,'')}/check-symptoms`,{
-      method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({symptoms})
+
+let assessmentState = {
+  active: false,
+  symptoms: [],
+  initialText: "",
+  answers: {},
+  followupCount: 0
+};
+
+function showAssessmentQuestion(data) {
+  const wrapper = document.createElement("div");
+  wrapper.className = "msg bot";
+
+  const question = document.createElement("p");
+  question.textContent = data.question;
+  wrapper.appendChild(question);
+
+  const choices = document.createElement("div");
+  choices.style.display = "flex";
+  choices.style.flexWrap = "wrap";
+  choices.style.gap = "8px";
+  choices.style.marginTop = "12px";
+
+  (data.options || ["Yes", "No", "Not sure"]).forEach(option => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = option;
+    button.style.padding = "9px 16px";
+    button.style.borderRadius = "20px";
+    button.style.cursor = "pointer";
+
+    button.addEventListener("click", () => {
+      const symptom = data.question_symptom;
+      if (!symptom) return;
+
+      const value = option === "Yes" ? true :
+                    option === "No" ? false : null;
+
+      assessmentState.answers[symptom] = value;
+      assessmentState.followupCount += 1;
+
+      addMessage(option, "user");
+      choices.querySelectorAll("button").forEach(b => b.disabled = true);
+
+      submitAssessment();
     });
-    if(!res.ok) throw new Error(`Server responded ${res.status}`);
-    const data=await res.json(); removeLoadingMessage();
-    if(!Array.isArray(data.results)||data.results.length===0){
-      addMessage("I couldn't find a matching entry in the supplied datasets. This doesn't mean nothing is wrong. Try short symptom terms separated by commas, or consult a healthcare professional.",'bot');
-      return;
-    }
-    addResults(data);
-  }catch(err){
-    removeLoadingMessage();
-    addMessage("I couldn't reach the assistant service. Check the deployed backend URL and its CORS settings.",'bot');
-    console.error(err);
-  }finally{sendBtn.disabled=false;}
+
+    choices.appendChild(button);
+  });
+
+  wrapper.appendChild(choices);
+  messages.appendChild(wrapper);
+  messages.scrollTop = messages.scrollHeight;
 }
+
+function showAssessmentResults(data) {
+  if (Array.isArray(data.results) && data.results.length) {
+    addResults({
+      ...data,
+      results: data.results.slice(0, 3)
+    });
+  } else {
+    addMessage(
+      data.message ||
+      "There is insufficient information for useful dataset matches. Please consult a qualified healthcare professional.",
+      "bot"
+    );
+  }
+
+  assessmentState.active = false;
+
+  const restart = document.createElement("button");
+  restart.type = "button";
+  restart.textContent = "Start new assessment";
+  restart.style.marginTop = "10px";
+  restart.style.padding = "10px 16px";
+  restart.style.borderRadius = "20px";
+  restart.addEventListener("click", () => {
+    assessmentState = {
+      active: false,
+      symptoms: [],
+      initialText: "",
+      answers: {},
+      followupCount: 0
+    };
+    addMessage("Please describe the symptoms you are experiencing.", "bot");
+    input.focus();
+  });
+
+  const wrapper = document.createElement("div");
+  wrapper.className = "msg bot";
+  wrapper.appendChild(restart);
+  messages.appendChild(wrapper);
+}
+
+async function submitAssessment(additionalText = "") {
+  addLoadingMessage();
+  sendBtn.disabled = true;
+
+  try {
+    const response = await fetch(
+      `${API_BASE.replace(/\/$/, "")}/assessment/next`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          symptoms: assessmentState.symptoms,
+          text: assessmentState.initialText,
+          additional_text: additionalText,
+          answers: assessmentState.answers,
+          followup_count: assessmentState.followupCount
+        })
+      }
+    );
+
+    if (!response.ok) {
+      throw new Error(`Server responded ${response.status}`);
+    }
+
+    const data = await response.json();
+    removeLoadingMessage();
+
+    if (data.done === false && data.question_symptom) {
+      assessmentState.active = true;
+      showAssessmentQuestion(data);
+    } else {
+      showAssessmentResults(data);
+    }
+
+  } catch (error) {
+    removeLoadingMessage();
+    addMessage(
+      "I couldn't reach the assessment service. Please try again.",
+      "bot"
+    );
+    console.error(error);
+  } finally {
+    sendBtn.disabled = false;
+  }
+}
+
+async function handleSend(customText) {
+  const text = (customText || input.value).trim();
+  if (!text) return;
+
+  addMessage(text, "user");
+  input.value = "";
+
+  if (!assessmentState.active) {
+    assessmentState = {
+      active: true,
+      symptoms: text.toLowerCase()
+        .split(/,| and /)
+        .map(s => s.trim())
+        .filter(Boolean),
+      initialText: text,
+      answers: {},
+      followupCount: 0
+    };
+
+    document.getElementById("assistant")
+      .scrollIntoView({ behavior: "smooth", block: "center" });
+
+    await submitAssessment();
+  } else {
+    // Additional details during an ongoing assessment.
+    await submitAssessment(text);
+  }
+}
+
 sendBtn.addEventListener('click',()=>handleSend());
 input.addEventListener('keydown',e=>{
   if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();handleSend();}
