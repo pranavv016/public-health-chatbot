@@ -525,10 +525,6 @@ function addResults(data){
 }
 async function handleSend(customText){
   const text=(customText||input.value).trim(); if(!text) return;
-  if(API_BASE.includes('https://contribute-common-centered-branches.trycloudflare.com')){
-    addMessage('The backend is not connected yet. Set API_BASE in this file to your deployed FastAPI backend URL.', 'bot');
-    return;
-  }
   addMessage(text,'user'); input.value='';
   document.getElementById('assistant').scrollIntoView({behavior:'smooth',block:'center'});
   const symptoms=text.toLowerCase().split(/,| and /).map(s=>s.trim()).filter(Boolean);
